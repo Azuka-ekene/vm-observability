@@ -1,0 +1,56 @@
+rule_files:
+  - ../rules/alerts.yml
+  - ../rules/recording.yml
+
+evaluation_interval: 15s
+
+tests:
+  - name: alloy down for 2 minutes fires CollectorDown
+    interval: 15s
+    input_series:
+      - series: 'up{job="alloy", instance="alloy:12345"}'
+        values: '0+0x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: CollectorDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: CollectorDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              signal: monitoring
+              job: alloy
+              instance: alloy:12345
+            exp_annotations:
+              summary: "alloy is down; RED metrics and logs are not being collected"
+              action: "Run 'docker compose ps' and 'docker compose logs --tail=50 alloy', then 'docker compose up -d alloy'."
+              runbook: "docs/RUNBOOK.md#collectordown"
+
+  - name: alloy up does not fire CollectorDown
+    interval: 15s
+    input_series:
+      - series: 'up{job="alloy", instance="alloy:12345"}'
+        values: '1+0x20'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: CollectorDown
+        exp_alerts: []
+
+  - name: alloy missing from prometheus fires CollectorMissing
+    interval: 15s
+    input_series:
+      - series: 'up{job="node", instance="node-exporter:9100"}'
+        values: '1+0x20'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: CollectorMissing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              signal: monitoring
+              job: alloy
+            exp_annotations:
+              summary: "Alloy is not in Prometheus at all: the scrape config is missing or broken"
+              action: "Check prometheus/prometheus.yml and 'docker compose logs prometheus'."
+              runbook: "docs/RUNBOOK.md#collectordown"

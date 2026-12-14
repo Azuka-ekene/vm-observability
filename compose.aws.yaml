@@ -1,0 +1,32 @@
+# EC2 only. Compose merges this file ON TOP of compose.yaml (COMPOSE_FILE in .env).
+# Only the differences from the laptop setup live here.
+# "!override" replaces the list instead of adding to it.
+
+services:
+  nginx:
+    ports: !override ["80:80"]                       # the app is on port 80 on EC2
+    volumes:
+      - /var/log/observability:/var/log/nginx        # a host folder, so the CloudWatch agent can read it
+
+  alloy:
+    volumes:
+      - /var/log/observability:/var/log/nginx:ro     # same folder, read-only for Alloy
+      - /var/log:/host/var/log:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - alloy-data:/var/lib/alloy/data
+
+  node-exporter:
+    pid: host
+    command:
+      - --path.rootfs=/host                          # report the REAL host disks, not the container's
+    volumes:
+      - /:/host:ro,rslave
+      - simdisk:/simdisk
+
+  # Stay on the box. Reach them over an SSM tunnel (see the grafana_tunnel output).
+  grafana:
+    ports: !override ["127.0.0.1:3000:3000"]
+  prometheus:
+    ports: !override ["127.0.0.1:9090:9090"]
+  alertmanager:
+    ports: !override ["127.0.0.1:9093:9093"]

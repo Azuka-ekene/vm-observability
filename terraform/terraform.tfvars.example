@@ -1,0 +1,4 @@
+# Copy to terraform.tfvars (git-ignored) and fill in.
+admin_cidr = "YOUR.PUBLIC.IP.HERE/32"   # find it with: curl -s https://checkip.amazonaws.com
+repo_url   = "https://github.com/YOUR-USER/YOUR-REPO.git"
+region     = "eu-west-1"

@@ -1,0 +1,16 @@
+groups:
+  - name: red-recording
+    interval: 15s
+    rules:
+      - record: app:http_requests:rate1m
+        expr: sum(rate(loki_process_custom_http_requests_total[1m]))
+      - record: app:http_errors:rate1m
+        expr: sum(rate(loki_process_custom_http_requests_total{status=~"5.."}[1m]))
+      - record: app:http_error_ratio:rate1m
+        expr: app:http_errors:rate1m / app:http_requests:rate1m
+      - record: app:http_request_duration_seconds:p50
+        expr: histogram_quantile(0.50, sum by (le) (rate(loki_process_custom_http_request_duration_seconds_bucket[1m])))
+      - record: app:http_request_duration_seconds:p95
+        expr: histogram_quantile(0.95, sum by (le) (rate(loki_process_custom_http_request_duration_seconds_bucket[1m])))
+      - record: app:http_request_duration_seconds:p99
+        expr: histogram_quantile(0.99, sum by (le) (rate(loki_process_custom_http_request_duration_seconds_bucket[1m])))

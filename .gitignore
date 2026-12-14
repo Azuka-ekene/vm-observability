@@ -1,0 +1,13 @@
+# Secrets: never commit these
+.env
+*.tfvars
+!terraform.tfvars.example
+
+# Terraform state holds resource details; keep it out of Git
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl.bak
+
+# Local tooling
+*.pem

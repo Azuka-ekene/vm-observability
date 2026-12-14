@@ -1,0 +1,110 @@
+# NOTE: `for:` durations are short so the demo is watchable.
+# In production use 5-15m for infra alerts to avoid flapping.
+groups:
+  - name: golden-signals-app
+    rules:
+      - alert: HighErrorRate            # ERRORS
+        expr: app:http_error_ratio:rate1m > 0.05
+        for: 1m
+        labels: { severity: critical, signal: errors }
+        annotations:
+          summary: "5xx error ratio is {{ $value | humanizePercentage }} (threshold 5%)"
+          runbook: "docs/RUNBOOK.md#higherrorrate"
+
+      - alert: HighLatencyP95           # LATENCY
+        expr: app:http_request_duration_seconds:p95 > 1
+        for: 1m
+        labels: { severity: warning, signal: latency }
+        annotations:
+          summary: "p95 latency is {{ $value | humanizeDuration }} (threshold 1s)"
+          runbook: "docs/RUNBOOK.md#highlatencyp95"
+
+      - alert: TrafficDropped           # TRAFFIC
+        expr: app:http_requests:rate1m < 0.2 * avg_over_time(app:http_requests:rate1m[30m] offset 5m)
+        for: 2m
+        labels: { severity: warning, signal: traffic }
+        annotations:
+          summary: "Request rate fell below 20% of the 30m baseline"
+
+      - alert: AppProbeFailing
+        expr: probe_success{job="blackbox-http"} == 0
+        for: 1m
+        labels: { severity: critical, signal: availability }
+        annotations:
+          summary: "Synthetic probe to {{ $labels.instance }} is failing"
+
+  - name: infrastructure-saturation     # SATURATION
+    rules:
+      - alert: InstanceDown
+        expr: up{job="node"} == 0
+        for: 1m
+        labels: { severity: critical, signal: availability }
+        annotations:
+          summary: "{{ $labels.instance }} ({{ $labels.job }}) is unreachable"
+
+      - alert: DiskUsageHigh
+        expr: |
+          100 * (1 - node_filesystem_avail_bytes{fstype=~"ext4|xfs|btrfs|tmpfs",mountpoint!~"/(dev|proc|sys|run).*|/etc/.*"}
+                   / node_filesystem_size_bytes{fstype=~"ext4|xfs|btrfs|tmpfs",mountpoint!~"/(dev|proc|sys|run).*|/etc/.*"}) > 80
+        for: 1m
+        labels: { alertgroup: disk, severity: warning, signal: saturation }
+        annotations:
+          summary: "Disk {{ $labels.mountpoint }} on {{ $labels.instance }} is {{ $value | printf \"%.0f\" }}% full"
+          runbook: "docs/RUNBOOK.md#diskusagehigh"
+
+      - alert: DiskUsageCritical
+        expr: |
+          100 * (1 - node_filesystem_avail_bytes{fstype=~"ext4|xfs|btrfs|tmpfs",mountpoint!~"/(dev|proc|sys|run).*|/etc/.*"}
+                   / node_filesystem_size_bytes{fstype=~"ext4|xfs|btrfs|tmpfs",mountpoint!~"/(dev|proc|sys|run).*|/etc/.*"}) > 95
+        for: 1m
+        labels: { alertgroup: disk, severity: critical, signal: saturation }
+        annotations:
+          summary: "Disk {{ $labels.mountpoint }} on {{ $labels.instance }} is {{ $value | printf \"%.0f\" }}% full - writes will fail soon"
+
+      - alert: DiskWillFillIn24h
+        expr: predict_linear(node_filesystem_avail_bytes{fstype=~"ext4|xfs|btrfs",mountpoint!~"/(dev|proc|sys|run).*|/etc/.*"}[6h], 24*3600) < 0
+        for: 30m
+        labels: { alertgroup: disk, severity: warning, signal: saturation }
+        annotations:
+          summary: "{{ $labels.mountpoint }} on {{ $labels.instance }} is predicted to fill within 24h"
+
+      - alert: HighCpuUsage
+        expr: 100 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100 > 85
+        for: 5m
+        labels: { severity: warning, signal: saturation }
+        annotations:
+          summary: "CPU on {{ $labels.instance }} at {{ $value | printf \"%.0f\" }}%"
+
+      - alert: HighMemoryUsage
+        expr: 100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) > 90
+        for: 5m
+        labels: { severity: warning, signal: saturation }
+        annotations:
+          summary: "Memory on {{ $labels.instance }} at {{ $value | printf \"%.0f\" }}%"
+
+      - alert: HighLoadPerCore
+        expr: node_load5 / count by (instance) (node_cpu_seconds_total{mode="idle"}) > 2
+        for: 10m
+        labels: { severity: warning, signal: saturation }
+        annotations:
+          summary: "5m load per core is {{ $value | printf \"%.1f\" }} on {{ $labels.instance }}"
+
+  - name: collectors                  # MONITORING: telemetry itself is down = we are blind
+    rules:
+      - alert: CollectorDown
+        expr: up{job=~"alloy|loki"} == 0
+        for: 2m
+        labels: { severity: critical, signal: monitoring }
+        annotations:
+          summary: "{{ $labels.job }} is down; RED metrics and logs are not being collected"
+          action: "Run 'docker compose ps' and 'docker compose logs --tail=50 {{ $labels.job }}', then 'docker compose up -d {{ $labels.job }}'."
+          runbook: "docs/RUNBOOK.md#collectordown"
+
+      - alert: CollectorMissing
+        expr: absent(up{job="alloy"})
+        for: 2m
+        labels: { severity: critical, signal: monitoring }
+        annotations:
+          summary: "Alloy is not in Prometheus at all: the scrape config is missing or broken"
+          action: "Check prometheus/prometheus.yml and 'docker compose logs prometheus'."
+          runbook: "docs/RUNBOOK.md#collectordown"

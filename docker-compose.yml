@@ -1,0 +1,124 @@
+# Observability lab: monitor a "legacy" app WITHOUT touching its code.
+#   metrics : node-exporter (host), blackbox (probes), alloy (RED metrics derived from nginx access logs)
+#   logs    : alloy -> loki
+#   alerts  : prometheus rules -> alertmanager -> alert-sink (stand-in for Slack/PagerDuty)
+name: obs-lab
+
+services:
+  # ---------- The "existing application" (untouched, uninstrumented) ----------
+  legacy-app:
+    build: ./legacy-app
+    ports: ["127.0.0.1:9000:8000"]        # direct port, used only by the chaos script
+    restart: unless-stopped
+
+  nginx:                                   # reverse proxy in front of the app; writes JSON access logs
+    image: nginx:1.27-alpine
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - nginx-logs:/var/log/nginx
+    ports: ["8080:80"]
+    depends_on: [legacy-app]
+    restart: unless-stopped
+
+  loadgen:                                 # simulated users
+    image: curlimages/curl:8.10.1
+    entrypoint: ["/bin/sh", "/loadgen.sh"]
+    volumes: ["./loadgen/loadgen.sh:/loadgen.sh:ro"]
+    depends_on: [nginx]
+    restart: unless-stopped
+
+  chaos:                                   # sandbox used to fill the simulated disk
+    image: alpine:3.20
+    command: ["sleep", "infinity"]
+    volumes: ["simdisk:/simdisk"]
+
+  # ---------- Metrics ----------
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    volumes: ["simdisk:/simdisk"]          # 100 MB tmpfs so we can safely simulate "disk > 80%"
+    restart: unless-stopped
+
+  blackbox:
+    image: prom/blackbox-exporter:v0.25.0
+    volumes: ["./blackbox/blackbox.yml:/etc/blackbox/blackbox.yml:ro"]
+    command: ["--config.file=/etc/blackbox/blackbox.yml"]
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus-data:/prometheus
+    ports: ["9090:9090"]
+    depends_on: [alertmanager]
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    volumes: ["./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro"]
+    ports: ["9093:9093"]
+    restart: unless-stopped
+
+  alert-sink:                              # prints every webhook it receives: `docker compose logs -f alert-sink`
+    image: mendhak/http-https-echo:34
+    environment: { HTTPS_PORT: "0", LOG_IGNORE_PATH: "/healthz" }
+    restart: unless-stopped
+
+  # ---------- Logs ----------
+  loki:
+    image: grafana/loki:3.2.0
+    command: ["-config.file=/etc/loki/loki.yml"]
+    volumes:
+      - ./loki/loki.yml:/etc/loki/loki.yml:ro
+      - loki-data:/loki
+    ports: ["127.0.0.1:3100:3100"]
+    restart: unless-stopped
+
+  alloy:                                   # ships logs to Loki and derives RED metrics (replaces Promtail, EOL 2026-03-02)
+    image: grafana/alloy:v1.21.0
+    user: root                             # needs the Docker socket and /var/log
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data # positions live on a volume, so a recreate does not re-read logs
+      - /etc/alloy/config.alloy
+    ports: ["127.0.0.1:12345:12345"]        # Alloy UI, debugging only
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - nginx-logs:/var/log/nginx:ro
+      - /var/log:/host/var/log:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - alloy-data:/var/lib/alloy/data
+    depends_on: [loki]
+    restart: unless-stopped
+
+  # ---------- Visualisation ----------
+  grafana:
+    image: grafana/grafana:11.2.2
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/golden-signals-red.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports: ["3000:3000"]
+    depends_on: [prometheus, loki]
+    restart: unless-stopped
+
+volumes:
+  nginx-logs:
+  prometheus-data:
+  loki-data:
+  grafana-data:
+  alloy-data:
+  simdisk:
+    driver: local
+    driver_opts: { type: tmpfs, device: tmpfs, o: "size=100m" }

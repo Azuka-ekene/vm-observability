@@ -1,0 +1,110 @@
+// Grafana Alloy: replaces Promtail (EOL 2 March 2026).
+// Ships logs to Loki and turns the nginx JSON access log into RED metrics.
+// Converted from promtail/promtail.yml with `alloy convert`, then corrected by hand:
+//   - discovery.relabel had empty targets (the converter drops them)
+//   - positions moved from /tmp to Alloy's storage volume
+
+// ---------- where logs go ----------
+loki.write "default" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
+
+// ---------- nginx access log: logs + RED metrics ----------
+loki.source.file "nginx_access" {
+  targets = [{
+    __address__ = "localhost",
+    __path__    = "/var/log/nginx/access.json",
+    job         = "nginx",
+    app         = "legacy-app",
+    source      = "nginx-access",
+  }]
+  forward_to = [loki.process.nginx_access.receiver]
+}
+
+loki.process "nginx_access" {
+  forward_to = [loki.write.default.receiver]
+
+  stage.json {
+    expressions = {
+      method       = "method",
+      status       = "status",
+      request_time = "request_time",
+    }
+  }
+
+  // Use status and method as labels for the metrics below...
+  stage.labels {
+    values = {
+      method = null,
+      status = null,
+    }
+  }
+
+  // ...then drop them from the Loki stream so the index stays small.
+  // status is still queryable with `| json`.
+  stage.metrics {
+    metric.counter {
+      name              = "http_requests_total"
+      description       = "Requests seen in the nginx access log (Rate + Errors)"
+      action            = "inc"
+      match_all         = true
+      max_idle_duration = "24h"
+    }
+
+    metric.histogram {
+      name              = "http_request_duration_seconds"
+      description       = "Request latency from nginx $request_time (Duration)"
+      source            = "request_time"
+      buckets           = [0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]
+      max_idle_duration = "24h"
+    }
+  }
+
+  stage.label_drop {
+    values = ["status", "method"]
+  }
+}
+
+// ---------- host logs (syslog, auth, ...) ----------
+loki.source.file "host_logs" {
+  targets = [{
+    __address__ = "localhost",
+    __path__    = "/host/var/log/*.log",
+    source      = "syslog",
+  }]
+  forward_to = [loki.write.default.receiver]
+}
+
+// ---------- container stdout/stderr ----------
+discovery.docker "containers" {
+  host             = "unix:///var/run/docker.sock"
+  refresh_interval = "10s"
+}
+
+discovery.relabel "containers" {
+  targets = discovery.docker.containers.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+
+  rule {
+    target_label = "source"
+    replacement  = "docker"
+  }
+}
+
+loki.source.docker "containers" {
+  host          = "unix:///var/run/docker.sock"
+  targets       = discovery.relabel.containers.output
+  forward_to    = [loki.write.default.receiver]
+}
